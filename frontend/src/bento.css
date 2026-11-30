@@ -1185,6 +1185,15 @@
   border-radius: 14px;
 }
 
+.chat-message-content {
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.chat-message-content p { margin: 0 0 8px; }
+.chat-message-content p:last-child { margin-bottom: 0; }
+.chat-message-content ul { margin: 4px 0 10px; padding-left: 20px; }
+.chat-message-content li { padding-left: 2px; margin: 3px 0; }
+
 .chat-box input {
   border: 0;
   outline: 0;

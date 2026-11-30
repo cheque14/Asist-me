@@ -147,7 +147,7 @@ def validar_telefono(valor):
     return telefono
 
 
-def error_disponibilidad_cita(error):
+def error_disponibilidad_cita_datos(error):
     """Expose known booking validation failures without database internals."""
     detail = str(error)
     for message in (
@@ -155,7 +155,16 @@ def error_disponibilidad_cita(error):
         "La nueva fecha y hora deben ser futuras", "La fecha y hora deben ser futuras",
     ):
         if message in detail:
-            return jsonify({"error": message}), 409
+            return {"error": message}, 409
+    return None
+
+
+def error_disponibilidad_cita(error):
+    """Expose known booking validation failures without database internals."""
+    mapped = error_disponibilidad_cita_datos(error)
+    if mapped:
+        payload, status = mapped
+        return jsonify(payload), status
     return None
 
 
@@ -586,21 +595,12 @@ def gestionar_horarios_medico():
         return jsonify({"error": "No se pudo guardar el horario"}), 500
 
 
-@app.route("/api/medicos/<int:medico_id>/disponibilidad", methods=["GET"])
-def obtener_disponibilidad_medico(medico_id):
-    fecha_param = request.args.get("fecha")
-    tipo_cita_param = request.args.get("tipo_cita_id")
-    if not fecha_param or not tipo_cita_param:
-        return jsonify({"error": "Se requieren fecha y tipo_cita_id"}), 400
-    try:
-        fecha = parsear_fecha_iso(fecha_param)
-        tipo_cita_id = int(tipo_cita_param)
+def consultar_disponibilidad_datos(medico_id, fecha_param, tipo_cita_id_param=None):
+    fecha = parsear_fecha_iso(fecha_param)
+    if tipo_cita_id_param is not None:
+        tipo_cita_id = int(tipo_cita_id_param)
         if tipo_cita_id < 1:
             raise ValueError("El tipo de cita no es válido.")
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
-
-    try:
         medico = (
             supabase.table("medicos")
             .select("zona_horaria")
@@ -608,11 +608,28 @@ def obtener_disponibilidad_medico(medico_id):
             .single()
             .execute()
         ).data
-        zona = ZoneInfo(medico["zona_horaria"])
-        ahora_local = datetime.now(zona).date()
-        if fecha < ahora_local:
-            return jsonify({"error": "No se pueden consultar fechas pasadas"}), 400
+    else:
+        medico_resp = (
+            supabase.table("medicos")
+            .select("zona_horaria")
+            .eq("id", medico_id)
+            .execute()
+        ).data
+        if isinstance(medico_resp, list):
+            if not medico_resp:
+                raise ValueError("Médico no encontrado.")
+            medico = medico_resp[0]
+        elif isinstance(medico_resp, dict):
+            medico = medico_resp
+        else:
+            raise ValueError("Médico no encontrado.")
 
+    zona = ZoneInfo(medico["zona_horaria"])
+    ahora_local = datetime.now(zona).date()
+    if fecha < ahora_local:
+        raise ValueError("No se pueden consultar fechas pasadas")
+
+    if tipo_cita_id_param is not None:
         tipo_cita = (
             supabase.table("tipos_cita_medico")
             .select("id, duracion_minutos")
@@ -622,113 +639,142 @@ def obtener_disponibilidad_medico(medico_id):
             .execute()
         ).data
         duracion = int(30 if tipo_cita.get("duracion_minutos") is None else tipo_cita["duracion_minutos"])
-        if duracion < 1:
-            raise ValueError("La duración del tipo de cita no es válida.")
-
-        bloques = (
-            supabase.table("horarios_medico")
-            .select("hora_inicio, hora_fin")
+    else:
+        tipos_resp = (
+            supabase.table("tipos_cita_medico")
+            .select("id, duracion_minutos")
             .eq("medico_id", medico_id)
-            .eq("dia_semana", fecha.weekday())
-            .order("hora_inicio")
+            .order("id")
             .execute()
         ).data
+        if isinstance(tipos_resp, list) and tipos_resp:
+            tipo_cita = tipos_resp[0]
+            tipo_cita_id = tipo_cita.get("id")
+            duracion = int(30 if tipo_cita.get("duracion_minutos") is None else tipo_cita["duracion_minutos"])
+        elif isinstance(tipos_resp, dict):
+            tipo_cita_id = tipos_resp.get("id")
+            duracion = int(30 if tipos_resp.get("duracion_minutos") is None else tipos_resp["duracion_minutos"])
+        else:
+            tipo_cita_id = None
+            duracion = 30
 
-        inicio_dia = datetime.combine(fecha, time.min, tzinfo=zona)
-        fin_dia = datetime.combine(fecha + timedelta(days=1), time.min, tzinfo=zona)
-        ahora_utc = datetime.now(timezone.utc)
-        citas = (
-            supabase.table("citas")
-            .select("fecha_hora, tipo_cita_id, estado")
+    if duracion < 1:
+        raise ValueError("La duración del tipo de cita no es válida.")
+
+    bloques = (
+        supabase.table("horarios_medico")
+        .select("hora_inicio, hora_fin")
+        .eq("medico_id", medico_id)
+        .eq("dia_semana", fecha.weekday())
+        .order("hora_inicio")
+        .execute()
+    ).data or []
+
+    inicio_dia = datetime.combine(fecha, time.min, tzinfo=zona)
+    fin_dia = datetime.combine(fecha + timedelta(days=1), time.min, tzinfo=zona)
+    ahora_utc = datetime.now(timezone.utc)
+    citas = (
+        supabase.table("citas")
+        .select("fecha_hora, tipo_cita_id, estado")
+        .eq("medico_id", medico_id)
+        .gte("fecha_hora", (inicio_dia.astimezone(timezone.utc) - timedelta(days=1)).isoformat())
+        .lt("fecha_hora", fin_dia.astimezone(timezone.utc).isoformat())
+        .execute()
+    ).data or []
+
+    citas_activas = [
+        cita for cita in citas
+        if (cita.get("estado") or "").strip().lower()
+        not in {"cancelada", "cancelado", "canceled", "cancelled", "anulada", "anulado", "rechazada", "rejected"}
+    ]
+    tipos_existentes = {
+        cita.get("tipo_cita_id") for cita in citas_activas
+        if cita.get("tipo_cita_id") is not None
+    }
+    duraciones = {}
+    if tipos_existentes:
+        tipos = (
+            supabase.table("tipos_cita_medico")
+            .select("id, duracion_minutos")
+            .in_("id", list(tipos_existentes))
             .eq("medico_id", medico_id)
-            .gte("fecha_hora", (inicio_dia.astimezone(timezone.utc) - timedelta(days=1)).isoformat())
-            .lt("fecha_hora", fin_dia.astimezone(timezone.utc).isoformat())
             .execute()
-        ).data
+        ).data or []
+        duraciones = {tipo["id"]: int(30 if tipo.get("duracion_minutos") is None else tipo["duracion_minutos"])
+                      for tipo in tipos}
 
-        citas_activas = [
-            cita for cita in citas
-            if (cita.get("estado") or "").strip().lower()
-            not in {"cancelada", "cancelado", "canceled", "cancelled", "anulada", "anulado", "rechazada", "rejected"}
-        ]
-        tipos_existentes = {
-            cita.get("tipo_cita_id") for cita in citas_activas
-            if cita.get("tipo_cita_id") is not None
-        }
-        duraciones = {}
-        if tipos_existentes:
-            tipos = (
-                supabase.table("tipos_cita_medico")
-                .select("id, duracion_minutos")
-                .in_("id", list(tipos_existentes))
-                .eq("medico_id", medico_id)
-                .execute()
-            ).data
-            duraciones = {tipo["id"]: int(30 if tipo.get("duracion_minutos") is None else tipo["duracion_minutos"])
-                          for tipo in tipos}
+    ocupadas = []
+    for cita in citas_activas:
+        cita_tipo = cita.get("tipo_cita_id")
+        if cita_tipo is not None and cita_tipo not in duraciones:
+            raise ValueError("Una cita existente no tiene un tipo de cita válido.")
+        inicio_cita = datetime.fromisoformat(cita["fecha_hora"].replace("Z", "+00:00"))
+        if inicio_cita.tzinfo is None:
+            inicio_cita = inicio_cita.replace(tzinfo=timezone.utc)
+        fin_cita = inicio_cita + timedelta(minutes=duraciones.get(cita_tipo, 30))
+        ocupadas.append((inicio_cita, fin_cita))
 
-        ocupadas = []
-        for cita in citas_activas:
-            cita_tipo = cita.get("tipo_cita_id")
-            if cita_tipo is not None and cita_tipo not in duraciones:
-                raise ValueError("Una cita existente no tiene un tipo de cita válido.")
-            inicio_cita = datetime.fromisoformat(cita["fecha_hora"].replace("Z", "+00:00"))
-            if inicio_cita.tzinfo is None:
-                inicio_cita = inicio_cita.replace(tzinfo=timezone.utc)
-            fin_cita = inicio_cita + timedelta(minutes=duraciones.get(cita_tipo, 30))
-            ocupadas.append((inicio_cita, fin_cita))
+    # Reservations can start before this day and still overlap its first block.
+    reservas = (supabase.table("solicitudes_cambio_cita")
+                .select("fecha_hora_solicitada, duracion_minutos")
+                .eq("medico_solicitado_id", medico_id)
+                .in_("estado", ["pendiente", "pendiente_paciente", "pendiente_medico"])
+                .gte("fecha_hora_solicitada", (inicio_dia.astimezone(timezone.utc) - timedelta(days=1)).isoformat())
+                .lt("fecha_hora_solicitada", fin_dia.astimezone(timezone.utc).isoformat())
+                .execute()).data or []
+    for reserva in reservas:
+        inicio_reserva = datetime.fromisoformat(reserva["fecha_hora_solicitada"].replace("Z", "+00:00"))
+        if inicio_reserva.tzinfo is None:
+            inicio_reserva = inicio_reserva.replace(tzinfo=timezone.utc)
+        ocupadas.append((inicio_reserva, inicio_reserva + timedelta(minutes=int(reserva["duracion_minutos"]))))
 
-        # Reservations can start before this day and still overlap its first block.
-        reservas = (supabase.table("solicitudes_cambio_cita")
-                    .select("fecha_hora_solicitada, duracion_minutos")
-                    .eq("medico_solicitado_id", medico_id)
-                    .in_("estado", ["pendiente", "pendiente_paciente", "pendiente_medico"])
-                    .gte("fecha_hora_solicitada", (inicio_dia.astimezone(timezone.utc) - timedelta(days=1)).isoformat())
-                    .lt("fecha_hora_solicitada", fin_dia.astimezone(timezone.utc).isoformat())
-                    .execute()).data or []
-        for reserva in reservas:
-            inicio_reserva = datetime.fromisoformat(reserva["fecha_hora_solicitada"].replace("Z", "+00:00"))
-            if inicio_reserva.tzinfo is None:
-                inicio_reserva = inicio_reserva.replace(tzinfo=timezone.utc)
-            ocupadas.append((inicio_reserva, inicio_reserva + timedelta(minutes=int(reserva["duracion_minutos"]))))
+    disponibles = []
+    for bloque in bloques:
+        hora_inicio = time.fromisoformat(bloque["hora_inicio"])
+        hora_fin = time.fromisoformat(bloque["hora_fin"])
+        cursor_local = datetime.combine(fecha, hora_inicio)
+        fin_bloque_local = datetime.combine(fecha, hora_fin)
+        fin_bloque_utc = fin_bloque_local.replace(tzinfo=zona).astimezone(timezone.utc)
+        while cursor_local + timedelta(minutes=duracion) <= fin_bloque_local:
+            inicio_local = cursor_local.replace(tzinfo=zona)
+            inicio_utc = inicio_local.astimezone(timezone.utc)
+            fin_utc = inicio_utc + timedelta(minutes=duracion)
+            fin_candidato = fin_utc.astimezone(zona)
+            hora_local_valida = inicio_utc.astimezone(zona).replace(tzinfo=None) == cursor_local
+            hay_conflicto = any(
+                inicio_utc < ocupada_fin and fin_utc > ocupada_inicio
+                for ocupada_inicio, ocupada_fin in ocupadas
+            )
+            if (
+                hora_local_valida
+                and fin_utc <= fin_bloque_utc
+                and inicio_utc > ahora_utc
+                and not hay_conflicto
+            ):
+                disponibles.append({
+                    "inicio": inicio_local.isoformat(),
+                    "fin": fin_candidato.isoformat(),
+                })
+            cursor_local += timedelta(minutes=duracion)
 
-        disponibles = []
-        for bloque in bloques:
-            hora_inicio = time.fromisoformat(bloque["hora_inicio"])
-            hora_fin = time.fromisoformat(bloque["hora_fin"])
-            cursor_local = datetime.combine(fecha, hora_inicio)
-            fin_bloque_local = datetime.combine(fecha, hora_fin)
-            fin_bloque_utc = fin_bloque_local.replace(tzinfo=zona).astimezone(timezone.utc)
-            while cursor_local + timedelta(minutes=duracion) <= fin_bloque_local:
-                inicio_local = cursor_local.replace(tzinfo=zona)
-                inicio_utc = inicio_local.astimezone(timezone.utc)
-                fin_utc = inicio_utc + timedelta(minutes=duracion)
-                fin_candidato = fin_utc.astimezone(zona)
-                hora_local_valida = inicio_utc.astimezone(zona).replace(tzinfo=None) == cursor_local
-                hay_conflicto = any(
-                    inicio_utc < ocupada_fin and fin_utc > ocupada_inicio
-                    for ocupada_inicio, ocupada_fin in ocupadas
-                )
-                if (
-                    hora_local_valida
-                    and fin_utc <= fin_bloque_utc
-                    and inicio_utc > ahora_utc
-                    and not hay_conflicto
-                ):
-                    disponibles.append({
-                        "inicio": inicio_local.isoformat(),
-                        "fin": fin_candidato.isoformat(),
-                    })
-                cursor_local += timedelta(minutes=duracion)
+    return {
+        "medico_id": medico_id,
+        "fecha": fecha.isoformat(),
+        "zona_horaria": medico["zona_horaria"],
+        "tipo_cita_id": tipo_cita_id,
+        "duracion_minutos": duracion,
+        "disponibles": disponibles,
+    }
 
-        return jsonify({
-            "medico_id": medico_id,
-            "fecha": fecha.isoformat(),
-            "zona_horaria": medico["zona_horaria"],
-            "tipo_cita_id": tipo_cita_id,
-            "duracion_minutos": duracion,
-            "disponibles": disponibles,
-        })
+
+@app.route("/api/medicos/<int:medico_id>/disponibilidad", methods=["GET"])
+def obtener_disponibilidad_medico(medico_id):
+    fecha_param = request.args.get("fecha")
+    tipo_cita_param = request.args.get("tipo_cita_id")
+    if not fecha_param or not tipo_cita_param:
+        return jsonify({"error": "Se requieren fecha y tipo_cita_id"}), 400
+    try:
+        return jsonify(consultar_disponibilidad_datos(medico_id, fecha_param, tipo_cita_param))
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
     except Exception as error:
@@ -755,44 +801,71 @@ def obtener_especialidades():
 # ----------------------------------------------------
 # OBTENER MEDICOS REGISTRADOS
 # ----------------------------------------------------
+def obtener_medicos_datos():
+    # Read the profile row without assuming every optional column has been migrated.
+    medicos_resp = supabase.table("medicos").select("*").execute()
+    medicos = medicos_resp.data or []
+    if not medicos:
+        return []
+
+    user_ids = [m["usuario_id"] for m in medicos if m.get("usuario_id")]
+    usuarios_resp = supabase.table("usuarios").select("*").in_("id", user_ids).execute()
+    usuarios_map = {u["id"]: u for u in (usuarios_resp.data or [])}
+
+    try:
+        espec_resp = supabase.table("especialidades").select("*").execute()
+        espec_map = {e["id"]: e["nombre"] for e in (espec_resp.data or [])}
+    except Exception as specialty_error:
+        print(f"Aviso: no se pudieron resolver especialidades médicas: {specialty_error}")
+        espec_map = {}
+
+    resultado = []
+    for m in medicos:
+        u = usuarios_map.get(m["usuario_id"], {})
+        nombre_partes = f"{u.get('nombres') or ''} {u.get('apellidos') or ''}".strip()
+        nombre = nombre_partes or u.get("username") or u.get("email") or f"Médico #{m['id']}"
+        if not nombre.lower().startswith("dr"):
+            nombre = f"Dr. {nombre}"
+        resultado.append({
+            "id": m["id"],
+            "usuario_id": m["usuario_id"],
+            "nombre": nombre,
+            "email": u.get("email"),
+            "especialidad": espec_map.get(m["especialidad_id"], "Medicina General"),
+            "especialidad_id": m.get("especialidad_id"),
+            "licencia_medica": m.get("licencia_medica"),
+            "zona_horaria": m.get("zona_horaria", "UTC"),
+        })
+    return resultado
+
+
+def obtener_especialidades_y_medicos_datos(especialidad=None):
+    especialidades = (
+        supabase.table("especialidades")
+        .select("id, nombre")
+        .order("id", desc=False)
+        .execute()
+    ).data or []
+    medicos = [
+        {
+            "id": m["id"],
+            "nombre": m["nombre"],
+            "especialidad": m["especialidad"],
+            "especialidad_id": m.get("especialidad_id"),
+            "zona_horaria": m.get("zona_horaria", "UTC"),
+        }
+        for m in obtener_medicos_datos()
+    ]
+    if especialidad and isinstance(especialidad, str) and especialidad.strip():
+        filtro = especialidad.strip().lower()
+        medicos = [m for m in medicos if filtro in (m.get("especialidad") or "").lower()]
+    return {"especialidades": especialidades, "medicos": medicos}
+
+
 @app.route("/api/medicos", methods=["GET"])
 def listar_medicos():
     try:
-        # Read the profile row without assuming every optional column has been migrated.
-        medicos_resp = supabase.table("medicos").select("*").execute()
-        medicos = medicos_resp.data or []
-        if not medicos:
-            return jsonify([])
-
-        user_ids = [m["usuario_id"] for m in medicos if m.get("usuario_id")]
-        usuarios_resp = supabase.table("usuarios").select("*").in_("id", user_ids).execute()
-        usuarios_map = {u["id"]: u for u in (usuarios_resp.data or [])}
-
-        try:
-            espec_resp = supabase.table("especialidades").select("*").execute()
-            espec_map = {e["id"]: e["nombre"] for e in (espec_resp.data or [])}
-        except Exception as specialty_error:
-            print(f"Aviso: no se pudieron resolver especialidades médicas: {specialty_error}")
-            espec_map = {}
-
-        resultado = []
-        for m in medicos:
-            u = usuarios_map.get(m["usuario_id"], {})
-            nombre_partes = f"{u.get('nombres') or ''} {u.get('apellidos') or ''}".strip()
-            nombre = nombre_partes or u.get("username") or u.get("email") or f"Médico #{m['id']}"
-            if not nombre.lower().startswith("dr"):
-                nombre = f"Dr. {nombre}"
-            resultado.append({
-                "id": m["id"],
-                "usuario_id": m["usuario_id"],
-                "nombre": nombre,
-                "email": u.get("email"),
-                "especialidad": espec_map.get(m["especialidad_id"], "Medicina General"),
-                "especialidad_id": m.get("especialidad_id"),
-                "licencia_medica": m.get("licencia_medica"),
-                "zona_horaria": m.get("zona_horaria", "UTC"),
-            })
-        return jsonify(resultado)
+        return jsonify(obtener_medicos_datos())
     except Exception as e:
         print(f"Error listando medicos: {e}")
         return jsonify({"error": "No se pudieron obtener los médicos"}), 500
@@ -874,12 +947,12 @@ def normalizar_horario_cambio(datos, medico_id):
     ))
 
 
-def error_workflow_cita(error):
+def error_workflow_cita_datos(error):
     """Fail closed if migration 011 is absent; never expose database diagnostics."""
     detail = str(error)
     if any(marker in detail.lower() for marker in ("pgrst202", "pgrst203", "42883", "schema cache", "does not exist")):
-        return jsonify({"error": "Aplica backend/migrations/011_audit_workflow_fixes.sql antes de modificar citas."}), 503
-    availability = error_disponibilidad_cita(error)
+        return {"error": "Aplica backend/migrations/011_audit_workflow_fixes.sql antes de modificar citas."}, 503
+    availability = error_disponibilidad_cita_datos(error)
     if availability:
         return availability
     for message, status in (
@@ -894,47 +967,55 @@ def error_workflow_cita(error):
         ("No tienes permiso para cambiar el estado", 403),
     ):
         if message in detail:
-            return jsonify({"error": message}), status
-    return jsonify({"error": "No se pudo modificar la cita"}), 500
+            return {"error": message}, status
+    return {"error": "No se pudo modificar la cita"}, 500
 
 
-@app.route("/api/citas", methods=["GET"])
-def listar_citas():
-    usuario, error = autenticar_peticion()
-    if error:
-        return error
+def error_workflow_cita(error):
+    """Fail closed if migration 011 is absent; never expose database diagnostics."""
+    payload, status = error_workflow_cita_datos(error)
+    return jsonify(payload), status
 
-    rol = usuario["rol"]
+
+def resolver_perfil_usuario(usuario, crear_paciente=False):
+    rol = usuario.get("rol")
     perfil_id = usuario.get("perfil_id")
+    if perfil_id:
+        return perfil_id
+    if rol == "paciente":
+        p = supabase.table("pacientes").select("id").eq("usuario_id", usuario["id"]).execute()
+        if p.data:
+            return p.data[0]["id"]
+        if crear_paciente:
+            creado = supabase.table("pacientes").insert({"usuario_id": usuario["id"]}).execute()
+            return creado.data[0]["id"] if creado.data else None
+    elif rol == "medico":
+        m = supabase.table("medicos").select("id").eq("usuario_id", usuario["id"]).execute()
+        if m.data:
+            return m.data[0]["id"]
+    return None
 
-    if not perfil_id:
-        if rol == "paciente":
-            p = supabase.table("pacientes").select("id").eq("usuario_id", usuario["id"]).execute()
-            if p.data:
-                perfil_id = p.data[0]["id"]
-            else:
-                creado = supabase.table("pacientes").insert({"usuario_id": usuario["id"]}).execute()
-                perfil_id = creado.data[0]["id"] if creado.data else None
-        elif rol == "medico":
-            m = supabase.table("medicos").select("id").eq("usuario_id", usuario["id"]).execute()
-            if m.data:
-                perfil_id = m.data[0]["id"]
 
+def obtener_citas_usuario_datos(usuario, estado=None):
+    rol = usuario["rol"]
+    perfil_id = resolver_perfil_usuario(usuario, crear_paciente=True)
     if not perfil_id:
-        return jsonify([])
+        return []
+
+    estado_filtro = validar_estado_cita(estado) if (estado is not None and str(estado).strip()) else None
+
+    query = supabase.table("citas").select("*")
+    if rol == "paciente":
+        query = query.eq("paciente_id", perfil_id)
+    else:
+        query = query.eq("medico_id", perfil_id)
+
+    citas_resp = query.order("fecha_hora", desc=False).execute()
+    citas = citas_resp.data or []
+    if not citas:
+        return []
 
     try:
-        query = supabase.table("citas").select("*")
-        if rol == "paciente":
-            query = query.eq("paciente_id", perfil_id)
-        else:
-            query = query.eq("medico_id", perfil_id)
-
-        citas_resp = query.order("fecha_hora", desc=False).execute()
-        citas = citas_resp.data or []
-        if not citas:
-            return jsonify([])
-
         solicitudes_map = {}
         try:
             solicitudes = (
@@ -1023,108 +1104,104 @@ def listar_citas():
                 "created_at": c.get("created_at"),
                 "solicitud_cambio": solicitud,
             })
-        return jsonify(resultado)
     except Exception as e:
         print(f"Error listando citas: {e}")
-        # The appointment rows are still useful when an optional enrichment table
-        # (notifications/change requests/profile joins) is not migrated yet.
-        try:
-            return jsonify([
-                {
-                    "id": cita.get("id"),
-                    "fecha_hora": cita.get("fecha_hora"),
-                    "estado": cita.get("estado", "pendiente"),
-                    "medico_id": cita.get("medico_id"),
-                    "paciente_id": cita.get("paciente_id"),
-                    "persona_atendida_id": cita.get("persona_atendida_id"),
-                    "zona_horaria": None,
-                    "medico_nombre": "Médico Especialista",
-                    "especialidad": "Medicina General",
-                    "paciente_nombre": "Paciente",
-                    "paciente_email": "",
-                    "paciente_telefono": "",
-                    "motivo": cita.get("motivo") or cita.get("notas"),
-                    "solicitud_cambio": None,
-                }
-                for cita in citas
-            ])
-        except Exception:
-            return jsonify({"error": "No se pudieron obtener las citas"}), 500
+        resultado = [
+            {
+                "id": cita.get("id"),
+                "fecha_hora": cita.get("fecha_hora"),
+                "estado": cita.get("estado", "pendiente"),
+                "medico_id": cita.get("medico_id"),
+                "paciente_id": cita.get("paciente_id"),
+                "persona_atendida_id": cita.get("persona_atendida_id"),
+                "zona_horaria": None,
+                "medico_nombre": "Médico Especialista",
+                "especialidad": "Medicina General",
+                "paciente_nombre": "Paciente",
+                "paciente_email": "",
+                "paciente_telefono": "",
+                "motivo": cita.get("motivo") or cita.get("notas"),
+                "solicitud_cambio": None,
+            }
+            for cita in citas
+        ]
+
+    if estado_filtro:
+        resultado = [c for c in resultado if (c.get("estado") or "").strip().lower() == estado_filtro]
+    return resultado
 
 
-@app.route("/api/citas", methods=["POST"])
-def crear_cita():
+@app.route("/api/citas", methods=["GET"])
+def listar_citas():
     usuario, error = autenticar_peticion()
     if error:
         return error
+    try:
+        return jsonify(obtener_citas_usuario_datos(usuario))
+    except Exception as e:
+        print(f"Error listando citas: {e}")
+        return jsonify({"error": "No se pudieron obtener las citas"}), 500
 
-    datos = request.get_json(silent=True) or {}
+
+def crear_cita_usuario_datos(usuario, datos):
     if not isinstance(datos, dict):
-        return jsonify({"error": "Envía los datos de la cita como un objeto"}), 400
+        return {"error": "Envía los datos de la cita como un objeto"}, 400
     medico_id = datos.get("medico_id")
     fecha_hora = datos.get("fecha_hora")
     horario_local = "fecha_local" in datos or "hora_local" in datos
 
     if horario_local and fecha_hora:
-        return jsonify({"error": "Envía fecha y hora del consultorio o fecha_hora, no ambas"}), 400
+        return {"error": "Envía fecha y hora del consultorio o fecha_hora, no ambas"}, 400
     if horario_local and (not datos.get("fecha_local") or not datos.get("hora_local")):
-        return jsonify({"error": "Selecciona fecha y hora del consultorio"}), 400
+        return {"error": "Selecciona fecha y hora del consultorio"}, 400
     if not medico_id or (not fecha_hora and not horario_local):
-        return jsonify({"error": "Se requieren medico_id y fecha_hora"}), 400
+        return {"error": "Se requieren medico_id y fecha_hora"}, 400
 
     para_otra_persona = datos.get("es_para_otra_persona", False)
     if not isinstance(para_otra_persona, bool):
-        return jsonify({"error": "Indica si la cita es para otra persona"}), 400
+        return {"error": "Indica si la cita es para otra persona"}, 400
     beneficiario_nombre = str(datos.get("beneficiario_nombre") or "").strip()
     beneficiario_telefono = str(datos.get("beneficiario_telefono") or "").strip()
     motivo = str(datos.get("motivo") or "").strip()
     if not motivo:
-        return jsonify({"error": "El motivo de la cita es obligatorio"}), 400
+        return {"error": "El motivo de la cita es obligatorio"}, 400
     if para_otra_persona and (not beneficiario_nombre or not beneficiario_telefono):
-        return jsonify({"error": "Para una cita de otra persona se requiere nombre y teléfono"}), 400
+        return {"error": "Para una cita de otra persona se requiere nombre y teléfono"}, 400
 
     rol = usuario["rol"]
-    paciente_id = None
     if rol == "paciente":
-        paciente_id = usuario.get("perfil_id")
-        if not paciente_id:
-            p = supabase.table("pacientes").select("id").eq("usuario_id", usuario["id"]).execute()
-            if p.data:
-                paciente_id = p.data[0]["id"]
-            else:
-                creado = supabase.table("pacientes").insert({"usuario_id": usuario["id"]}).execute()
-                paciente_id = creado.data[0]["id"] if creado.data else None
+        paciente_id = resolver_perfil_usuario(usuario, crear_paciente=True)
     else:
         paciente_id = datos.get("paciente_id")
 
     if not paciente_id:
-        return jsonify({"error": "No se pudo determinar el paciente para la cita"}), 400
+        return {"error": "No se pudo determinar el paciente para la cita"}, 400
 
     try:
         # A physician cannot create their own clinical-access relationship by
         # inserting a confirmed appointment for an arbitrary patient account.
         if rol == "medico":
             if para_otra_persona or int(medico_id) != usuario.get("perfil_id"):
-                return jsonify({"error": "La primera cita de esta persona debe solicitarla el paciente"}), 403
+                return {"error": "La primera cita de esta persona debe solicitarla el paciente"}, 403
             existing_care = (supabase.table("citas").select("id")
                              .eq("paciente_id", int(paciente_id)).eq("medico_id", usuario["perfil_id"])
                              .eq("es_para_otra_persona", False)
                              .in_("estado", ["confirmada", "reprogramada", "completada"])
                              .limit(1).execute()).data or []
             if not existing_care:
-                return jsonify({"error": "La primera cita de esta persona debe solicitarla el paciente"}), 403
+                return {"error": "La primera cita de esta persona debe solicitarla el paciente"}, 403
 
         attended_id = datos.get("persona_atendida_id")
         if attended_id is not None:
             if type(attended_id) is not int or not 0 < attended_id <= 9223372036854775807:
-                return jsonify({"error": "Selecciona una persona registrada válida"}), 400
+                return {"error": "Selecciona una persona registrada válida"}, 400
             subjects = (supabase.table("personas_atendidas")
                         .select("id,paciente_id,tipo,nombre,telefono").eq("id", attended_id)
                         .eq("paciente_id", int(paciente_id)).execute()).data or []
             if not subjects or subjects[0]["paciente_id"] != int(paciente_id) or (
                 subjects[0]["tipo"] == "beneficiario"
             ) != para_otra_persona:
-                return jsonify({"error": "La persona seleccionada no corresponde a esta cuenta y cita"}), 403
+                return {"error": "La persona seleccionada no corresponde a esta cuenta y cita"}, 403
             if para_otra_persona:
                 beneficiario_nombre = subjects[0]["nombre"]
                 beneficiario_telefono = subjects[0].get("telefono") or beneficiario_telefono
@@ -1133,23 +1210,23 @@ def crear_cita():
             medico = (supabase.table("medicos").select("zona_horaria")
                       .eq("id", int(medico_id)).execute()).data
             if not medico:
-                return jsonify({"error": "Médico no encontrado"}), 404
+                return {"error": "Médico no encontrado"}, 404
             fecha_hora = convertir_horario_consultorio_a_utc(
                 datos["fecha_local"], datos["hora_local"], medico[0].get("zona_horaria")
             )
         fecha_str = normalizar_fecha_hora_cita(fecha_hora)
 
         if rol not in ("paciente", "medico"):
-            return jsonify({"error": "El rol no puede crear citas"}), 403
+            return {"error": "El rol no puede crear citas"}, 403
 
         servicio_id = None
         if datos.get("servicio_id") not in (None, ""):
             try:
                 servicio_id = int(datos["servicio_id"])
             except (TypeError, ValueError):
-                return jsonify({"error": "Selecciona un servicio válido"}), 400
+                return {"error": "Selecciona un servicio válido"}, 400
             if servicio_id <= 0:
-                return jsonify({"error": "Selecciona un servicio válido"}), 400
+                return {"error": "Selecciona un servicio válido"}, 400
             servicio = (
                 supabase.table("servicios_medico")
                 .select("id")
@@ -1158,7 +1235,7 @@ def crear_cita():
                 .execute()
             )
             if not servicio.data:
-                return jsonify({"error": "El servicio seleccionado no pertenece al médico elegido"}), 400
+                return {"error": "El servicio seleccionado no pertenece al médico elegido"}, 400
 
         nueva_cita = {
             "paciente_id": int(paciente_id),
@@ -1180,21 +1257,32 @@ def crear_cita():
         res = supabase.rpc("crear_cita_validada", {"p_datos": nueva_cita}).execute()
         if res.data:
             cita = res.data[0] if isinstance(res.data, list) else res.data
-            return jsonify({"mensaje": "Cita agendada con éxito", "cita": cita}), 201
-        return jsonify({"error": "No se pudo agendar la cita"}), 500
+            return {"mensaje": "Cita agendada con éxito", "cita": cita}, 201
+        return {"error": "No se pudo agendar la cita"}, 500
     except Exception as e:
         print(f"Error creando cita: {e}")
         detalle = str(e)
         for mensaje in ("Día no laboral", "Horario fuera de atención", "Horario ocupado o reservado"):
             if mensaje in detalle:
-                return jsonify({"error": mensaje}), 409
+                return {"error": mensaje}, 409
         if "crear_cita_validada" in detalle and any(
             marker in detalle.lower() for marker in ("pgrst202", "not found", "schema cache", "does not exist")
         ):
-            return jsonify({"error": "Aplica backend/migrations/010_citas_disponibilidad_notificaciones.sql antes de agendar citas."}), 503
+            return {"error": "Aplica backend/migrations/010_citas_disponibilidad_notificaciones.sql antes de agendar citas."}, 503
         if isinstance(e, ValueError):
-            return jsonify({"error": str(e)}), 400
-        return jsonify({"error": f"Error al agendar cita: {str(e)}"}), 500
+            return {"error": str(e)}, 400
+        return {"error": f"Error al agendar cita: {str(e)}"}, 500
+
+
+@app.route("/api/citas", methods=["POST"])
+def crear_cita():
+    usuario, error = autenticar_peticion()
+    if error:
+        return error
+
+    datos = request.get_json(silent=True) or {}
+    payload, status = crear_cita_usuario_datos(usuario, datos)
+    return jsonify(payload), status
 
 
 @app.route("/api/notificaciones", methods=["GET"])
@@ -1492,69 +1580,145 @@ def resolver_solicitud_cambio(solicitud_id):
         return error_workflow_cita(resolve_error)
 
 
+def cancelar_cita_usuario_datos(usuario, cita_id):
+    perfil_id = resolver_perfil_usuario(usuario)
+    if usuario["rol"] not in ("paciente", "medico") or not perfil_id:
+        return {"error": "No tienes permiso para cancelar esta cita"}, 403
+    try:
+        resultado = supabase.rpc("cambiar_estado_cita", {
+            "p_cita_id": cita_id, "p_rol": usuario["rol"],
+            "p_perfil_id": perfil_id, "p_estado": "cancelada",
+        }).execute().data
+        cita = resultado[0] if isinstance(resultado, list) and resultado else resultado
+        if not cita:
+            return {"error": "No se pudo cancelar la cita"}, 409
+        return {"mensaje": "Cita cancelada con éxito", "cita": cita}, 200
+    except Exception as cancel_error:
+        return error_workflow_cita_datos(cancel_error)
+
+
+def solicitar_reprogramacion_usuario_datos(usuario, cita_id, nueva_fecha, nueva_hora, motivo):
+    perfil_id = resolver_perfil_usuario(usuario)
+    rol = usuario.get("rol")
+    if rol not in ("paciente", "medico") or not perfil_id:
+        return {"error": "No tienes permiso para reprogramar esta cita"}, 403
+
+    try:
+        if rol == "paciente":
+            cita_rows = (
+                supabase.table("citas")
+                .select("id, medico_id, tipo_cita_id")
+                .eq("id", cita_id)
+                .eq("paciente_id", perfil_id)
+                .limit(1)
+                .execute()
+            ).data or []
+            if not cita_rows:
+                return {"error": "La cita no existe o no te pertenece"}, 404
+            medico_id = cita_rows[0]["medico_id"]
+            fecha_hora = normalizar_horario_cambio(
+                {"fecha_local": nueva_fecha, "hora_local": nueva_hora}, medico_id
+            )
+            solicitud = (
+                supabase.rpc("solicitar_cambio_cita_seguro", {
+                    "p_cita_id": cita_id,
+                    "p_paciente_id": perfil_id,
+                    "p_medico_solicitado_id": medico_id,
+                    "p_fecha_hora_solicitada": fecha_hora,
+                    "p_duracion_minutos": 30,
+                    "p_tipo_cita_id": cita_rows[0].get("tipo_cita_id"),
+                    "p_motivo": motivo,
+                }).execute()
+            ).data
+            return {
+                "mensaje": "Solicitud de reprogramación enviada; queda reservada hasta la decisión del médico",
+                "solicitud": solicitud,
+            }, 201
+
+        cita_rows = (
+            supabase.table("citas")
+            .select("id")
+            .eq("id", cita_id)
+            .eq("medico_id", perfil_id)
+            .limit(1)
+            .execute()
+        ).data or []
+        if not cita_rows:
+            return {"error": "La cita no existe o no te pertenece"}, 404
+        fecha_hora = normalizar_horario_cambio(
+            {"fecha_local": nueva_fecha, "hora_local": nueva_hora}, perfil_id
+        )
+        propuesta = (
+            supabase.rpc("proponer_cambio_cita_seguro", {
+                "p_cita_id": cita_id,
+                "p_medico_id": perfil_id,
+                "p_fecha_hora_solicitada": fecha_hora,
+                "p_motivo": motivo,
+            }).execute()
+        ).data
+        return {"mensaje": "Propuesta de reprogramación enviada al paciente", "solicitud": propuesta}, 201
+    except ValueError as validation_error:
+        return {"error": str(validation_error)}, 400
+    except Exception as change_error:
+        return error_workflow_cita_datos(change_error)
+
+
 @app.route("/api/citas/<int:cita_id>/cancelar", methods=["PUT"])
 def cancelar_cita(cita_id):
     usuario, error = autenticar_peticion()
     if error:
         return error
-    if usuario["rol"] not in ("paciente", "medico") or not usuario.get("perfil_id"):
-        return jsonify({"error": "No tienes permiso para cancelar esta cita"}), 403
-    try:
-        resultado = supabase.rpc("cambiar_estado_cita", {
-            "p_cita_id": cita_id, "p_rol": usuario["rol"],
-            "p_perfil_id": usuario["perfil_id"], "p_estado": "cancelada",
-        }).execute().data
-        cita = resultado[0] if isinstance(resultado, list) and resultado else resultado
-        if not cita:
-            return jsonify({"error": "No se pudo cancelar la cita"}), 409
-        return jsonify({"mensaje": "Cita cancelada con éxito", "cita": cita})
-    except Exception as cancel_error:
-        return error_workflow_cita(cancel_error)
+    payload, status = cancelar_cita_usuario_datos(usuario, cita_id)
+    return jsonify(payload), status
 
 
 # ----------------------------------------------------
 # SERVICIOS MÉDICOS
 # ----------------------------------------------------
+def obtener_servicios_datos():
+    res = supabase.table("servicios_medico").select("*").execute()
+    servicios = res.data or []
+    if not servicios:
+        return []
+
+    medico_ids = list({s["medico_id"] for s in servicios if s.get("medico_id")})
+    med_map = {}
+    if medico_ids:
+        meds = supabase.table("medicos").select("id, usuario_id, especialidad_id").in_("id", medico_ids).execute().data or []
+        u_ids = [m["usuario_id"] for m in meds if m.get("usuario_id")]
+        u_data = supabase.table("usuarios").select("id, nombres, apellidos").in_("id", u_ids).execute().data or []
+        u_map = {u["id"]: u for u in u_data}
+        esp_data = supabase.table("especialidades").select("id, nombre").execute().data or []
+        esp_map = {e["id"]: e["nombre"] for e in esp_data}
+        for m in meds:
+            u = u_map.get(m["usuario_id"], {})
+            nomb = f"{u.get('nombres') or ''} {u.get('apellidos') or ''}".strip() or "Médico"
+            if not nomb.lower().startswith("dr"):
+                nomb = f"Dr. {nomb}"
+            med_map[m["id"]] = {
+                "nombre": nomb,
+                "especialidad": esp_map.get(m["especialidad_id"], "Medicina General")
+            }
+
+    resultado = []
+    for s in servicios:
+        m_info = med_map.get(s.get("medico_id"), {})
+        resultado.append({
+            "id": s["id"],
+            "medico_id": s.get("medico_id"),
+            "servicio": s.get("nombre_servicio"),
+            "descripcion": s.get("descripcion", ""),
+            "precio": str(s.get("precio") or "0.00"),
+            "medico": m_info.get("nombre", "Especialista"),
+            "especialidad": m_info.get("especialidad", "Medicina General")
+        })
+    return resultado
+
+
 @app.route("/api/servicios", methods=["GET"])
 def listar_servicios():
     try:
-        res = supabase.table("servicios_medico").select("*").execute()
-        servicios = res.data or []
-        if not servicios:
-            return jsonify([])
-
-        medico_ids = list({s["medico_id"] for s in servicios if s.get("medico_id")})
-        med_map = {}
-        if medico_ids:
-            meds = supabase.table("medicos").select("id, usuario_id, especialidad_id").in_("id", medico_ids).execute().data or []
-            u_ids = [m["usuario_id"] for m in meds if m.get("usuario_id")]
-            u_data = supabase.table("usuarios").select("id, nombres, apellidos").in_("id", u_ids).execute().data or []
-            u_map = {u["id"]: u for u in u_data}
-            esp_data = supabase.table("especialidades").select("id, nombre").execute().data or []
-            esp_map = {e["id"]: e["nombre"] for e in esp_data}
-            for m in meds:
-                u = u_map.get(m["usuario_id"], {})
-                nomb = f"{u.get('nombres') or ''} {u.get('apellidos') or ''}".strip() or "Médico"
-                if not nomb.lower().startswith("dr"):
-                    nomb = f"Dr. {nomb}"
-                med_map[m["id"]] = {
-                    "nombre": nomb,
-                    "especialidad": esp_map.get(m["especialidad_id"], "Medicina General")
-                }
-
-        resultado = []
-        for s in servicios:
-            m_info = med_map.get(s.get("medico_id"), {})
-            resultado.append({
-                "id": s["id"],
-                "medico_id": s.get("medico_id"),
-                "servicio": s.get("nombre_servicio"),
-                "descripcion": s.get("descripcion", ""),
-                "precio": str(s.get("precio") or "0.00"),
-                "medico": m_info.get("nombre", "Especialista"),
-                "especialidad": m_info.get("especialidad", "Medicina General")
-            })
-        return jsonify(resultado)
+        return jsonify(obtener_servicios_datos())
     except Exception as e:
         print(f"Error listando servicios: {e}")
         return jsonify({"error": "No se pudieron obtener los servicios"}), 500
@@ -1587,6 +1751,32 @@ def crear_servicio():
         return jsonify({"error": str(e)}), 500
 
 
+try:
+    from backend.chatbot_ai import procesar_mensaje_chatbot
+except ModuleNotFoundError:
+    from chatbot_ai import procesar_mensaje_chatbot
+
+
+def _consultar_disponibilidad_chatbot(medico_id, fecha):
+    datos = consultar_disponibilidad_datos(medico_id, fecha)
+    datos["horarios_disponibles_hh_mm"] = [
+        slot["inicio"][11:16] for slot in (datos.get("disponibles") or [])
+    ]
+    return datos
+
+
+# Reuse the process-wide Supabase client from database.py; no per-request clients.
+SERVICIOS_CHATBOT = {
+    "listar_especialidades_y_medicos": obtener_especialidades_y_medicos_datos,
+    "listar_servicios": obtener_servicios_datos,
+    "consultar_disponibilidad": _consultar_disponibilidad_chatbot,
+    "consultar_mis_citas": obtener_citas_usuario_datos,
+    "agendar_cita": crear_cita_usuario_datos,
+    "cancelar_cita": cancelar_cita_usuario_datos,
+    "solicitar_reprogramacion": solicitar_reprogramacion_usuario_datos,
+}
+
+
 # ----------------------------------------------------
 # CHATBOT CON HISTORIAL
 # ----------------------------------------------------
@@ -1603,17 +1793,12 @@ def chat():
         return jsonify({"error": "Envía un mensaje de entre 1 y 2000 caracteres"}), 400
     mensaje = mensaje.strip()
 
-    texto_lower = mensaje.lower()
-    if "cita" in texto_lower or "agendar" in texto_lower:
-        respuesta = "Para agendar una cita, usa 'Nueva cita' o 'Agendar cita' y elige médico y horario disponible."
-    elif "espacio" in texto_lower or "disponib" in texto_lower or "horario" in texto_lower:
-        respuesta = "Consulta los horarios de cada médico al agendar. Las horas corresponden a la zona horaria del consultorio."
-    elif "receta" in texto_lower or "medic" in texto_lower:
-        respuesta = "Soy un asistente administrativo: no emito recetas, diagnósticos ni indicaciones de medicamentos. Consulta a tu médico para atención clínica."
-    elif "hola" in texto_lower or "buenos" in texto_lower:
-        respuesta = "¡Hola! Soy el asistente administrativo de Asist-me. Puedo orientarte sobre citas y horarios."
-    else:
-        respuesta = "Puedo orientarte sobre citas y horarios. No realizo diagnósticos ni emito recetas; para consultas clínicas, contacta a tu médico."
+    respuesta = procesar_mensaje_chatbot(
+        usuario=usuario,
+        mensaje=mensaje,
+        supabase_client=supabase,
+        servicios_backend=SERVICIOS_CHATBOT,
+    )
 
     try:
         supabase.table("historial_chat").insert({

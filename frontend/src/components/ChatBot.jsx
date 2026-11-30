@@ -1,18 +1,53 @@
 // src/components/ChatBot.jsx
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { enviarMensajeChat } from '../services/api';
 import Icon from './Icon';
+
+function renderMensaje(texto) {
+  const bloques = [];
+  let viñetas = [];
+  const contenidoEnLinea = (linea) => linea.split(/(\*\*[^*]+\*\*)/g).map((parte, indice) => (
+    parte.startsWith('**') && parte.endsWith('**')
+      ? <strong key={indice}>{parte.slice(2, -2)}</strong>
+      : parte
+  ));
+  const cerrarLista = () => {
+    if (viñetas.length) {
+      bloques.push(<ul key={`lista-${bloques.length}`}>{viñetas}</ul>);
+      viñetas = [];
+    }
+  };
+
+  String(texto || '').split(/\r?\n/).forEach((linea) => {
+    const viñeta = linea.match(/^\s*(?:[-*•])\s+(.+)$/);
+    if (viñeta) {
+      viñetas.push(<li key={`item-${viñetas.length}`}>{contenidoEnLinea(viñeta[1])}</li>);
+      return;
+    }
+    cerrarLista();
+    if (linea.trim()) {
+      bloques.push(<p key={`parrafo-${bloques.length}`}>{contenidoEnLinea(linea.replace(/^#{1,3}\s+/, ''))}</p>);
+    }
+  });
+  cerrarLista();
+  return bloques;
+}
 
 export default function ChatBot({ accessToken }) {
   const [abierto, setAbierto] = useState(false);
   const [input, setInput] = useState('');
   const [cargando, setCargando] = useState(false);
+  const finMensajesRef = useRef(null);
   const [mensajes, setMensajes] = useState([
     {
       remitente: 'bot',
       texto: 'Soy el asistente administrativo de Asist-me. Puedo orientarte sobre citas y navegación; no doy diagnósticos ni recetas.',
     },
   ]);
+
+  useEffect(() => {
+    finMensajesRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+  }, [mensajes, cargando]);
 
   const handleEnviar = async (e) => {
     if (e) e.preventDefault();
@@ -97,7 +132,7 @@ export default function ChatBot({ accessToken }) {
                       msg.remitente === 'usuario' ? '16px 16px 4px 16px' : '4px 16px 16px 16px',
                   }}
                 >
-                  {msg.texto}
+                  <div className="chat-message-content">{renderMensaje(msg.texto)}</div>
                 </div>
               </div>
             ))}
@@ -110,6 +145,7 @@ export default function ChatBot({ accessToken }) {
                 </div>
               </div>
             )}
+            <div ref={finMensajesRef} />
           </div>
 
           {/* Chips sugeridos rápidos */}

@@ -1,9 +1,13 @@
 # backend/app.py
 import re
+import json
+import unicodedata
+from queue import Queue
+from threading import Thread
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Flask, request, jsonify, make_response
+from flask import Flask, request, jsonify, make_response, Response, stream_with_context
 from flask_cors import CORS
 from database import supabase, sign_in_with_password, sign_up, request_auth_email_change, AuthEmailChangeError
 
@@ -1780,11 +1784,25 @@ SERVICIOS_CHATBOT = {
 # ----------------------------------------------------
 # CHATBOT CON HISTORIAL
 # ----------------------------------------------------
+_MENSAJES_TRIVIALES_CHAT = {
+    "hola", "buenos dias", "buenas tardes", "buenas noches", "que tal", "buenas",
+    "gracias", "ok", "listo", "adios",
+}
+
+
+def _normalizar_mensaje_chat(mensaje):
+    """Normaliza texto para comparar saludos, quitando acentos, puntuación y espacios extra."""
+    texto = unicodedata.normalize("NFD", mensaje.lower())
+    texto = "".join(caracter for caracter in texto if unicodedata.category(caracter) != "Mn")
+    texto = "".join(
+        " " if unicodedata.category(caracter).startswith("P") else caracter
+        for caracter in texto
+    )
+    return " ".join(texto.split())
+
+
 @app.route("/api/chat", methods=["POST"])
 def chat():
-    usuario, error = autenticar_peticion()
-    if error:
-        return error
     datos = request.get_json(silent=True)
     if not isinstance(datos, dict):
         return jsonify({"error": "El cuerpo de la solicitud debe ser un objeto JSON"}), 400
@@ -1793,23 +1811,89 @@ def chat():
         return jsonify({"error": "Envía un mensaje de entre 1 y 2000 caracteres"}), 400
     mensaje = mensaje.strip()
 
-    respuesta = procesar_mensaje_chatbot(
-        usuario=usuario,
-        mensaje=mensaje,
-        supabase_client=supabase,
-        servicios_backend=SERVICIOS_CHATBOT,
-    )
+    mensaje_normalizado = _normalizar_mensaje_chat(mensaje)
+    if mensaje_normalizado in _MENSAJES_TRIVIALES_CHAT:
+        if mensaje_normalizado == "adios":
+            respuesta_rapida = "¡Hasta luego!"
+        elif mensaje_normalizado == "gracias":
+            respuesta_rapida = "¡De nada! ¿Qué cita deseas consultar?"
+        else:
+            respuesta_rapida = "¡Hola! ¿Qué cita médica deseas agendar o consultar?"
 
-    try:
-        supabase.table("historial_chat").insert({
-            "usuario_id": usuario["id"],
-            "mensaje_usuario": mensaje,
-            "respuesta_bot": respuesta,
-        }).execute()
-    except Exception:
-        # History storage is best-effort; the response makes no persistence claim.
-        app.logger.warning("Chat history storage unavailable")
-    return jsonify({"respuesta": respuesta})
+        # Responder en el formato que espera cada cliente, sin IA ni acceso a Supabase.
+        if "text/event-stream" in request.headers.get("Accept", ""):
+            def evento_rapido():
+                yield f"event: chunk\ndata: {json.dumps({'texto': respuesta_rapida}, ensure_ascii=False)}\n\n"
+                yield f"event: done\ndata: {json.dumps({'respuesta': respuesta_rapida}, ensure_ascii=False)}\n\n"
+
+            return Response(
+                evento_rapido(),
+                mimetype="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        return jsonify({"respuesta": respuesta_rapida})
+
+    # Solo mensajes sustantivos requieren validar sesión y consultar el usuario.
+    usuario, error = autenticar_peticion()
+    if error:
+        return error
+
+    # Mantiene compatibilidad con clientes existentes que esperan JSON.
+    if "text/event-stream" not in request.headers.get("Accept", ""):
+        respuesta = procesar_mensaje_chatbot(
+            usuario=usuario,
+            mensaje=mensaje,
+            supabase_client=supabase,
+            servicios_backend=SERVICIOS_CHATBOT,
+        )
+        try:
+            supabase.table("historial_chat").insert({
+                "usuario_id": usuario["id"],
+                "mensaje_usuario": mensaje,
+                "respuesta_bot": respuesta,
+            }).execute()
+        except Exception:
+            app.logger.warning("Chat history storage unavailable")
+        return jsonify({"respuesta": respuesta})
+
+    eventos = Queue()
+
+    def producir_respuesta():
+        try:
+            respuesta = procesar_mensaje_chatbot(
+                usuario=usuario,
+                mensaje=mensaje,
+                supabase_client=supabase,
+                servicios_backend=SERVICIOS_CHATBOT,
+                on_chunk=lambda texto: eventos.put(("chunk", texto)),
+            )
+        except Exception:
+            app.logger.exception("Chat response generation failed")
+            respuesta = "No pude procesar tu mensaje. Inténtalo de nuevo."
+        try:
+            supabase.table("historial_chat").insert({
+                "usuario_id": usuario["id"],
+                "mensaje_usuario": mensaje,
+                "respuesta_bot": respuesta,
+            }).execute()
+        except Exception:
+            app.logger.warning("Chat history storage unavailable")
+        eventos.put(("done", respuesta))
+
+    @stream_with_context
+    def generar_eventos():
+        Thread(target=producir_respuesta, daemon=True).start()
+        while True:
+            tipo, contenido = eventos.get()
+            yield f"event: {tipo}\ndata: {json.dumps({'texto' if tipo == 'chunk' else 'respuesta': contenido}, ensure_ascii=False)}\n\n"
+            if tipo == "done":
+                break
+
+    return Response(
+        generar_eventos(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 

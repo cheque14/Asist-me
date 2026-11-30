@@ -56,26 +56,42 @@ export default function ChatBot({ accessToken }) {
     const textoUsuario = input.trim();
     setInput('');
 
-    setMensajes((prev) => [...prev, { remitente: 'usuario', texto: textoUsuario }]);
+    setMensajes((prev) => [
+      ...prev,
+      { remitente: 'usuario', texto: textoUsuario },
+      { remitente: 'bot', texto: '' },
+    ]);
     setCargando(true);
 
     try {
-      const res = await enviarMensajeChat(accessToken, textoUsuario);
-      setMensajes((prev) => [
-        ...prev,
-        {
-          remitente: 'bot',
-          texto: res?.respuesta || 'He registrado tu consulta. ¿Deseas algo más?',
-        },
-      ]);
+      const res = await enviarMensajeChat(accessToken, textoUsuario, (chunk) => {
+        setMensajes((prev) => {
+          const copia = [...prev];
+          const ultimo = copia[copia.length - 1];
+          if (ultimo?.remitente === 'bot') copia[copia.length - 1] = { ...ultimo, texto: ultimo.texto + chunk };
+          return copia;
+        });
+      });
+      setMensajes((prev) => {
+        const copia = [...prev];
+        const ultimo = copia[copia.length - 1];
+        if (ultimo?.remitente === 'bot') {
+          copia[copia.length - 1] = {
+            ...ultimo,
+            texto: res?.respuesta || ultimo.texto || '¿Qué cita deseas gestionar?',
+          };
+        }
+        return copia;
+      });
     } catch (error) {
-      setMensajes((prev) => [
-        ...prev,
-        {
-          remitente: 'bot',
-          texto: 'No pude conectar con el servidor en este momento. Inténtalo más tarde.',
-        },
-      ]);
+      setMensajes((prev) => {
+        const copia = [...prev];
+        const ultimo = copia[copia.length - 1];
+        if (ultimo?.remitente === 'bot') {
+          copia[copia.length - 1] = { ...ultimo, texto: 'No pude conectar con el servidor. Inténtalo más tarde.' };
+        }
+        return copia;
+      });
     } finally {
       setCargando(false);
     }

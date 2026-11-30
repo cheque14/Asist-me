@@ -253,15 +253,45 @@ export const crearServicioAPI = async (accessToken, datosServicio) => {
 };
 
 // Chatbot con persistencia
-export const enviarMensajeChat = async (accessToken, mensaje) => {
+export const enviarMensajeChat = async (accessToken, mensaje, onChunk = () => {}) => {
   const response = await fetch(`${API_URL}/chat`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + accessToken },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: "Bearer " + accessToken },
     body: JSON.stringify({ mensaje }),
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'No se pudo enviar el mensaje.');
-  return data;
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || 'No se pudo enviar el mensaje.');
+  }
+  if (!response.body) throw new Error('El navegador no pudo iniciar la respuesta en streaming.');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let respuesta = '';
+  let evento = '';
+  const procesarEvento = (bloque) => {
+    let datos = '';
+    bloque.split(/\r?\n/).forEach((linea) => {
+      if (linea.startsWith('event:')) evento = linea.slice(6).trim();
+      if (linea.startsWith('data:')) datos += linea.slice(5).trim();
+    });
+    if (!datos) return;
+    const payload = JSON.parse(datos);
+    if (evento === 'chunk') onChunk(payload.texto || '');
+    if (evento === 'done') respuesta = payload.respuesta || '';
+    evento = '';
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const bloques = buffer.split(/\r?\n\r?\n/);
+    buffer = bloques.pop() || '';
+    bloques.forEach(procesarEvento);
+    if (done) break;
+  }
+  if (buffer.trim()) procesarEvento(buffer);
+  return { respuesta };
 };
 
 export const obtenerEspecialidadesAPI = async () => {

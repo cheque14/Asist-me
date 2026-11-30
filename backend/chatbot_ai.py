@@ -7,6 +7,7 @@ import re
 import json
 import time
 import unicodedata
+from types import SimpleNamespace
 from threading import Lock
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -18,12 +19,12 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "gemini-2.5-flash"
-FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+MODEL_NAME = "gemini-2.5-flash-lite"
+FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 TEMPERATURE = 0.2
 MAX_HISTORY_MESSAGES = 6
 MAX_TOOL_ROUNDS = 3
-MAX_OUTPUT_TOKENS = 384
+MAX_OUTPUT_TOKENS = 150
 MAX_ID = 9223372036854775807
 MEXICO_TZ = ZoneInfo("America/Mexico_City")
 CATALOG_TTL_SECONDS = 600
@@ -103,15 +104,19 @@ def construir_system_prompt(
     nombre = str(usuario.get("nombre") or "Usuario").strip()
 
     return (
-        "Eres el asistente administrativo de Asist-me. Responde en español, con amabilidad y brevedad "
-        "(máximo 3 frases, salvo resúmenes de citas).\n"
+        "Eres el asistente administrativo de Asist-me. Responde en español con máximo 1 o 2 oraciones cortas "
+        "y menos de 35 palabras. Ve directo al punto: sin saludos largos, despedidas ni relleno.\n"
+        "Si el mensaje consiste solo en un saludo o cortesía, responde en máximo 10 palabras y no invoques herramientas. "
+        "Si contiene una solicitud real junto al saludo, atiende la solicitud normalmente.\n"
+        "Pide solo un dato faltante por turno, con una pregunta directa. Limítate a gestionar citas médicas; "
+        "no des explicaciones médicas ni consejos de salud.\n"
         f"Fecha y hora local: {dia_semana} {actual.day} de {mes} de {actual.year}, {hora_actual} "
         f"({fecha_iso}, America/Mexico_City). Usuario: {nombre}; rol: {rol}.\n\n"
         "Puedes orientar sobre Asist-me, disponibilidad y citas del usuario autenticado. Usa el catálogo real "
         "incluido abajo para médicos, especialidades, servicios y precios; nunca inventes resultados. "
         "No accedas ni reveles expedientes, notas clínicas o datos de otras personas.\n"
         "No diagnostiques, interpretes síntomas ni recomiendes medicamentos, dosis o tratamientos. Para consultas "
-        "clínicas, recomienda hablar con un profesional y ofrece ayuda para encontrar o agendar una cita.\n"
+        "clínicas, indica brevemente que solo puedes ayudar con citas.\n"
         "Interpreta fechas relativas usando la fecha local indicada.\n"
         "Antes de agendar, cancelar o solicitar una reprogramación, NO ejecutes la acción. Para agendar, primero "
         "confirma que el usuario eligió servicio_id del catálogo; informa su costo. Si no lo eligió, muestra opciones "
@@ -125,7 +130,7 @@ def construir_system_prompt(
         "• Médico: [nombre]\n• Especialidad: [especialidad]\n• Fecha: [día y fecha]\n"
         "• Servicio: [servicio]\n• Costo total: [$precio MXN]\n• Hora: [hora]\n• Motivo: [motivo]\n\n"
         "¿Confirmas que la agende? Responde: Sí, confirmar.\n"
-        "No uses Markdown con asteriscos. En respuestas normales, usa 1 o 2 frases.\n\n"
+        "No uses Markdown con asteriscos. En respuestas normales, usa 1 o 2 frases y menos de 35 palabras.\n\n"
         f"CATÁLOGO (JSON): {catalogo_json}"
     )
 
@@ -546,18 +551,41 @@ def _generar_contenido(
     gemini_client: Any,
     contents: list[types.Content],
     config: Callable[[str], types.GenerateContentConfig],
+    on_chunk: Callable[[str], None] | None = None,
 ) -> tuple[Any, str]:
-    """Invoca generate_content con respaldo automático ante 404/503 de un modelo."""
+    """Invoca el stream de Gemini y conserva las llamadas a herramientas para el flujo existente."""
     modelos = _modelos_candidatos()
     ultimo_error: Exception | None = None
     for idx, modelo in enumerate(modelos):
         try:
-            response = gemini_client.models.generate_content(
+            stream = gemini_client.models.generate_content_stream(
                 model=modelo,
                 contents=contents,
                 config=config(modelo),
             )
-            return response, modelo
+            textos: list[str] = []
+            llamadas: dict[str, Any] = {}
+            partes_modelo: list[Any] = []
+            for chunk in stream:
+                texto = getattr(chunk, "text", None)
+                if texto:
+                    textos.append(texto)
+                    if on_chunk:
+                        on_chunk(texto)
+                for llamada in (getattr(chunk, "function_calls", None) or []):
+                    nombre = getattr(llamada, "name", "")
+                    if nombre:
+                        llamadas[nombre] = llamada
+                candidatos = getattr(chunk, "candidates", None) or []
+                if candidatos:
+                    contenido = getattr(candidatos[0], "content", None)
+                    partes_modelo.extend(getattr(contenido, "parts", None) or [])
+            respuesta = SimpleNamespace(text="".join(textos), function_calls=list(llamadas.values()))
+            if partes_modelo:
+                respuesta.candidates = [SimpleNamespace(
+                    content=types.Content(role="model", parts=partes_modelo)
+                )]
+            return respuesta, modelo
         except genai_errors.APIError as err:
             code = getattr(err, "code", None)
             if code in (404, 503) and idx < len(modelos) - 1:
@@ -598,6 +626,7 @@ def procesar_mensaje_chatbot(
     supabase_client: Any,
     servicios_backend: dict[str, Callable[..., Any]],
     client: Any = None,
+    on_chunk: Callable[[str], None] | None = None,
 ) -> str:
     """Procesa un mensaje usando historial, Gemini Flash y Function Calling controlado."""
     gemini_client = client if client is not None else get_gemini_client()
@@ -611,7 +640,7 @@ def procesar_mensaje_chatbot(
         catalogo = catalogo_future.result()
     catalogo_json = json.dumps(catalogo, ensure_ascii=False, separators=(",", ":"))
     contents: list[types.Content] = [
-        *historial,
+        *historial[-(MAX_HISTORY_MESSAGES - 1):],
         types.Content(role="user", parts=[types.Part.from_text(text=mensaje)]),
     ]
 
@@ -624,7 +653,7 @@ def procesar_mensaje_chatbot(
     try:
         modelo_activo = MODEL_NAME
         for _ in range(MAX_TOOL_ROUNDS):
-            response, modelo_activo = _generar_contenido(gemini_client, contents, config)
+            response, modelo_activo = _generar_contenido(gemini_client, contents, config, on_chunk)
             function_calls = getattr(response, "function_calls", None) or []
             if not function_calls:
                 texto = (getattr(response, "text", None) or "").strip()
@@ -672,10 +701,10 @@ def procesar_mensaje_chatbot(
 
         # Si se agotaron las rondas de herramientas, solicita una respuesta final sin herramientas.
         final_config = _configuracion_modelo(modelo_activo, usuario, None, catalogo_json)
-        final_response = gemini_client.models.generate_content(
-            model=modelo_activo,
-            contents=contents,
-            config=final_config,
+        final_response, _ = _generar_contenido(
+            gemini_client, contents,
+            lambda _modelo: final_config,
+            on_chunk,
         )
         texto_final = (getattr(final_response, "text", None) or "").strip()
         return texto_final or "Necesito un poco más de detalle para completar tu solicitud. ¿Cómo deseas continuar?"
